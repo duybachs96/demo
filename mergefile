@@ -1,0 +1,66 @@
+
+	public static void mergeExcels(List<Path> inputFiles, Path outputFile) throws Exception {
+		// 1️⃣ Unzip first Excel as base
+		Path baseDir = Files.createTempDirectory("xlsxbase");
+		unzip(inputFiles.get(0).toFile(), baseDir.toFile());
+
+		// 2️⃣ Read its sheet1.xml
+		Path sheet1 = baseDir.resolve("xl/worksheets/sheet1.xml");
+		String baseXml = new String(Files.readAllBytes(sheet1), StandardCharsets.UTF_8);
+
+		// 3️⃣ Merge rows from others
+		StringBuilder mergedRows = new StringBuilder();
+		for (Path p : inputFiles.subList(1, inputFiles.size())) {
+			Path tmpDir = Files.createTempDirectory("xlsxpart");
+			unzip(p.toFile(), tmpDir.toFile());
+			Path tmpSheet = tmpDir.resolve("xl/worksheets/sheet1.xml");
+
+			String xml = new String(Files.readAllBytes(tmpSheet), StandardCharsets.UTF_8);
+
+			// Extract <sheetData> content
+			String rows = xml.replaceAll("(?s).*?<sheetData>(.*)</sheetData>.*", "$1");
+			mergedRows.append(rows);
+
+			FileUtils.deleteDirectory(tmpDir.toFile());
+		}
+
+		// 4️⃣ Replace <sheetData> section in base
+		String baseRows = baseXml.replaceAll("(?s).*?<sheetData>(.*)</sheetData>.*", "$1");
+		String finalXml = baseXml.replace(baseRows, baseRows + mergedRows);
+
+		Files.write(sheet1, finalXml.getBytes(StandardCharsets.UTF_8));
+
+		// 5️⃣ Zip back to .xlsx
+		zip(baseDir.toFile(), outputFile.toFile());
+
+		FileUtils.deleteDirectory(baseDir.toFile());
+	}
+
+	private static void unzip(File zipFile, File targetDir) throws IOException {
+		try (ZipInputStream zis = new ZipInputStream(Files.newInputStream(zipFile.toPath()))) {
+			ZipEntry entry;
+			while ((entry = zis.getNextEntry()) != null) {
+				File newFile = new File(targetDir, entry.getName());
+				if (entry.isDirectory()) newFile.mkdirs();
+				else {
+					newFile.getParentFile().mkdirs();
+					Files.copy(zis, newFile.toPath(), StandardCopyOption.REPLACE_EXISTING);
+				}
+			}
+		}
+	}
+
+	private static void zip(File dir, File outputFile) throws IOException {
+		try (ZipOutputStream zos = new ZipOutputStream(Files.newOutputStream(outputFile.toPath()))) {
+			Files.walk(dir.toPath()).filter(Files::isRegularFile).forEach(f -> {
+				try {
+					String entryName = dir.toPath().relativize(f).toString().replace("\\", "/");
+					zos.putNextEntry(new ZipEntry(entryName));
+					Files.copy(f, zos);
+					zos.closeEntry();
+				} catch (IOException e) {
+					throw new UncheckedIOException(e);
+				}
+			});
+		}
+	}
