@@ -1,0 +1,120 @@
+
+	public void printOutput(HttpServletResponse response, List<T> values, Path outputPath) throws IOException {
+		int chunkSize = CHUNK_SIZE; // Define chunk size for parallel processing
+		int totalChunks = (int) Math.ceil((double) values.size() / chunkSize);
+
+		// Use parallel streams to process chunks
+		List<Path> tempFiles = IntStream.range(0, totalChunks).parallel().mapToObj(chunkIndex -> {
+			int start = chunkIndex * chunkSize;
+			int end = Math.min(start + chunkSize, values.size());
+			List<OrderVmmReportPo> chunk = values.subList(start, end);
+
+			File tempFile;
+			try {
+				tempFile = File.createTempFile(chunkIndex + "_chunk_", ".xlsx");
+				try (FileOutputStream fos = new FileOutputStream(tempFile)) {
+					StandXlsxPrinter tempXlsx = new StandXlsxPrinter(fos, EXCEL_TEMPLATE); // Create a temporary Xlsx writer
+					tempXlsx.openSheet(SHEET_DETAIL_TRANSACTION);
+					int rn = start + this.start;
+
+					for (T v : chunk) {
+						tempXlsx.createRow(rn);
+						tempXlsx.write(number(++start), "A" + rn); // STT
+						rn++;
+					}
+					tempXlsx.close();
+
+				}
+				return tempFile.toPath();
+			} catch (IOException e) {
+				log.error("printToTempFiles {}", e.getMessage(), e);
+			}
+			return null;
+		}).filter(Objects::nonNull).collect(Collectors.toList());
+
+        mergeExcels(tempFiles, outputPath);
+        for (Path file : tempFiles) {
+            deleteFile(file);
+        }
+
+        response.getOutputStream().write(Files.readAllBytes(outputPath));
+        deleteFile(outputPath);
+	}
+
+    public static void deleteFile(Path file) throws IOException {
+        if (Files.exists(file)) {
+            Files.delete(file);
+        }
+    }
+
+	public void mergeExcels(List<Path> inputFiles, Path outputFile) throws IOException {
+		// 1️⃣ Unzip first Excel as base
+		Path baseDir = Files.createTempDirectory("xlsxbase");
+		unzip(outputFile.toFile(), baseDir.toFile());
+
+		// 2️⃣ Read its sheet1.xml
+		Path sheet1 = baseDir.resolve("xl/worksheets/sheet2.xml");
+		String baseXml = new String(Files.readAllBytes(sheet1), StandardCharsets.UTF_8);
+
+		// 3️⃣ Merge rows from others
+		StringBuilder mergedRows = new StringBuilder();
+		for (Path p : inputFiles) {
+			Path tmpDir = Files.createTempDirectory("xlsxpart");
+			unzip(p.toFile(), tmpDir.toFile());
+
+			Path tmpSheet = tmpDir.resolve("xl/worksheets/sheet2.xml");
+			if (!Files.exists(tmpSheet)) {
+				log.warn("⚠️ Skip file (no sheet1): {}", p);
+				FileUtils.deleteDirectory(tmpDir.toFile());
+				continue;
+			}
+
+			String xml = new String(Files.readAllBytes(tmpSheet), StandardCharsets.UTF_8);
+			String rows = xml.replaceAll("(?s).*?<sheetData>(.*)</sheetData>.*", "$1");
+
+			mergedRows.append(rows);
+
+			FileUtils.deleteDirectory(tmpDir.toFile());
+		}
+
+		// 4️⃣ Replace <sheetData> section in base
+		String finalXml = baseXml.replaceAll(
+				"(?s)(<sheetData>)(.*?)(</sheetData>)",
+				"$1" + Matcher.quoteReplacement(mergedRows.toString()) + "$3"
+		);
+		Files.write(sheet1, finalXml.getBytes(StandardCharsets.UTF_8));
+
+		// 5️⃣ Zip back to .xlsx
+		zip(baseDir.toFile(), outputFile.toFile());
+
+		FileUtils.deleteDirectory(baseDir.toFile());
+	}
+
+	private static void unzip(File zipFile, File targetDir) throws IOException {
+		try (ZipInputStream zis = new ZipInputStream(Files.newInputStream(zipFile.toPath()))) {
+			ZipEntry entry;
+			while ((entry = zis.getNextEntry()) != null) {
+				File newFile = new File(targetDir, entry.getName());
+				if (entry.isDirectory()) newFile.mkdirs();
+				else {
+					newFile.getParentFile().mkdirs();
+					Files.copy(zis, newFile.toPath(), StandardCopyOption.REPLACE_EXISTING);
+				}
+			}
+		}
+	}
+
+	private static void zip(File dir, File outputFile) throws IOException {
+		try (ZipOutputStream zos = new ZipOutputStream(Files.newOutputStream(outputFile.toPath()))) {
+			Files.walk(dir.toPath()).filter(Files::isRegularFile).forEach(f -> {
+				try {
+					String entryName = dir.toPath().relativize(f).toString().replace("\\", "/");
+					zos.putNextEntry(new ZipEntry(entryName));
+					Files.copy(f, zos);
+					zos.closeEntry();
+				} catch (IOException e) {
+					throw new UncheckedIOException(e);
+				}
+			});
+		}
+	}
